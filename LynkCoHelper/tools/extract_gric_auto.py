@@ -137,35 +137,38 @@ def app_main_pid():
     return None
 
 
-def snapshot_heap(pid, snap_dir, seq, block_mb=32):
-    """dump 目标进程 dalvik 主堆到分块文件，高地址块优先。
-
-    壳在 SDK init 后不久即 SIGSEGV（libndk 翻译），存活窗口只有几秒；
-    新分配的对象（解密后的密钥/配置对象）偏向堆高地址端，因此从堆尾
-    向堆头分块 dump：进程崩溃前的 partial 快照最可能覆盖到密钥。
-    返回本轮写入的文件路径列表（可能为空）。"""
+def snapshot_heap(pid, snap_dir, seq, block_mb=16):
+    """dump 目标进程 dalvik 主堆到分块文件（低地址活跃区优先，校验真实大小）。"""
     try:
-        regions = gk.find_heap_regions(None, pid, 400)
+        regions = gk.find_heap_regions(None, pid, 1200)
     except SystemExit:
         return []
     files = []
     bs = block_mb * 1048576
     for start, end, _name in regions:
-        # 从高到低切块：[(max(start, end-bs), end), ..., (start, start+bs)]
         blocks = []
-        hi = end
-        while hi > start:
-            lo = max(start, hi - bs)
+        lo = start
+        low_cap = min(end, start + 256 * 1048576)
+        while lo < low_cap:
+            hi = min(low_cap, lo + bs)
             blocks.append((lo, hi))
-            hi = lo
-        for lo, hi in blocks:
-            path = os.path.join(snap_dir, f"heap_{seq:03d}_{lo:x}.bin")
+            lo = hi
+        hi = end
+        high_floor = max(low_cap, end - 64 * 1048576)
+        while hi > high_floor:
+            lo2 = max(high_floor, hi - bs)
+            blocks.append((lo2, hi))
+            hi = lo2
+        for b_lo, b_hi in blocks:
             try:
-                blob = gk.dump_region(None, pid, lo, hi)
+                blob = gk.dump_region(None, pid, b_lo, b_hi)
             except Exception:
-                break   # 进程崩溃：已落盘的分块仍有价值
-            if not blob:
+                break
+            if not blob or len(blob) < 65536:
+                if app_main_pid() != pid:
+                    break
                 continue
+            path = os.path.join(snap_dir, f"heap_{seq:03d}_{b_lo:x}.bin")
             with open(path, "wb") as f:
                 f.write(blob)
             files.append(path)
@@ -173,67 +176,71 @@ def snapshot_heap(pid, snap_dir, seq, block_mb=32):
 
 
 def launch_app_and_wait():
-    """启动 App -> 点隐私协议 -> 跨崩溃重启跟踪主进程抓堆快照。
-
-    实证（run 38369132429）：壳在 libndk 翻译下周期性 SIGSEGV，系统自动
-    重启 App；重启后的进程会完成 SDK init、密钥解密进配置对象。因此：
-      1. 紧凑循环点「同意」（SDK init 被隐私协议阻塞，点不中则密钥不解密）；
-      2. 对每轮存活窗口抓高地址优先全堆快照（新对象偏向堆尾）；
-      3. 进程崩溃即停，用快照离线扫。
-    返回 [快照文件路径]（可为空；快照已覆盖活进程全堆，无需另做活扫）。"""
-    print(f"[*] 启动 App: {core.ACTIVITY}")
-    core.adb("shell", "am", "start", "-n", core.ACTIVITY)
-
-    # 1. 等主进程出现（TCG 下 am start 拉起进程可能要几分钟）
-    deadline = time.time() + (240 if core.SLOW_VM else 60)
-    pid = None
-    while time.time() < deadline:
-        pid = app_main_pid()
-        if pid:
-            break
-        time.sleep(5)
-    if not pid:
-        print("[警告] 未等到 App 主进程（启动失败或被反调试拦截？）")
-        return []
-    print(f"[*] App 主进程 PID = {pid}")
-
-    wait_sec = _wait_sec()
+    """启动 App -> 点隐私协议 -> 跨崩溃重启（最多重拉 3 次）抓堆快照。"""
     snap_dir = tempfile.mkdtemp(prefix="gric_snap_")
     snaps, seq = [], 0
     t0 = time.time()
+    wait_sec = _wait_sec()
+    consented = False
+    launches = 0
 
-    # 2. 紧凑循环点隐私协议/引导页（uiautomator 单次 ~6s，循环到点中/崩溃/超时）
-    print("[*] 尝试点掉隐私协议/引导页（SDK 初始化的前置）...")
-    while time.time() - t0 < wait_sec:
-        if app_main_pid() is None:
-            print("[警告] App 主进程已消失（未点中同意即崩溃）")
-            return snaps
-        if tap_consent():
+    while launches < 3 and time.time() - t0 < wait_sec + 120:
+        launches += 1
+        print(f"[*] 第 {launches} 次启动 App: {core.ACTIVITY}")
+        core.adb("shell", "am", "start", "-n", core.ACTIVITY)
+
+        deadline = time.time() + (180 if core.SLOW_VM else 45)
+        pid = None
+        while time.time() < deadline:
+            pid = app_main_pid()
+            if pid:
+                break
+            time.sleep(3)
+        if not pid:
+            print(f"[警告] 第 {launches} 次未等到主进程，重试...")
+            continue
+        print(f"[*] App 主进程 PID = {pid}")
+
+        if not consented:
+            print("[*] 尝试点掉隐私协议/引导页...")
+            c_end = time.time() + 40
+            while time.time() < c_end:
+                if app_main_pid() is None:
+                    break
+                if tap_consent():
+                    consented = True
+                    time.sleep(5)
+                    break
+        else:
+            time.sleep(8)
+            tap_consent()
+
+        seen_pid = app_main_pid()
+        if not seen_pid:
+            print(f"[警告] 第 {launches} 轮刚启动即崩溃，准备重启下一轮...")
+            time.sleep(3)
+            continue
+
+        print(f"[*] 第 {launches} 轮开始抓主进程堆快照（PID={seen_pid}）...")
+        for _ in range(3):
+            pid_now = app_main_pid()
+            if not pid_now:
+                print(f"[警告] 第 {launches} 轮主进程退出，已累计 {len(snaps)} 块有效快照")
+                break
+            if pid_now != seen_pid:
+                print(f"[*] 主进程 PID 变化 {seen_pid} -> {pid_now}（自动重启）")
+                seen_pid = pid_now
+                time.sleep(5)
+            files = snapshot_heap(pid_now, snap_dir, seq)
+            if files:
+                snaps.extend(files)
+                seq += 1
+                print(f"    ... {int(time.time() - t0)}s，第 {seq} 轮 +{len(files)} 块有效快照")
+            time.sleep(3)
+
+        if len(snaps) >= 8 and launches >= 2:
             break
 
-    # 3. 高地址优先分块快照：每轮覆盖当前主进程全堆，崩溃重启自动跟随；
-    #    周期性补点引导页后续页；主进程消失即停
-    print("[*] SDK 初始化中，高地址优先抓主进程堆快照...")
-    seen_pid = app_main_pid()
-    next_tap = time.time() + 20
-    while time.time() - t0 < wait_sec + 60:
-        pid = app_main_pid()
-        if pid is None:
-            print(f"[警告] 主进程已消失（libndk 崩溃常见），"
-                  f"用已抓到的 {len(snaps)} 个堆快照块离线扫描")
-            return snaps
-        if pid != seen_pid:
-            print(f"[*] 主进程 PID 变化 {seen_pid} -> {pid}（崩溃后重启），跟随新进程")
-            seen_pid = pid
-        if time.time() > next_tap:
-            next_tap += 20
-            tap_consent()
-        files = snapshot_heap(pid, snap_dir, seq)
-        if files:
-            snaps.extend(files)
-            seq += 1
-            print(f"    ... {int(time.time() - t0)}s，第 {seq} 轮 +{len(files)} 块")
-        time.sleep(2)
     return snaps
 
 
